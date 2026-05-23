@@ -26,9 +26,75 @@ use tracing::{debug, trace};
 
 pub type UpgradeMap = HashMap<(String, SourceId), Version>;
 
+pub enum UpdateOrExclude {
+    Update(Vec<String>),
+    Exclude(Vec<String>),
+    Empty,
+}
+
+impl UpdateOrExclude {
+    pub fn resolve(&self) -> CargoResult<UpdateOrExcludeResolved> {
+        match self {
+            UpdateOrExclude::Update(package) => Ok(UpdateOrExcludeResolved::Update(
+                package
+                    .iter()
+                    .map(|spec| {
+                        PackageIdSpec::parse(spec)
+                            .with_context(|| format!("invalid package ID specification: `{spec}`"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            )),
+            UpdateOrExclude::Exclude(package) => Ok(UpdateOrExcludeResolved::Exclude(
+                package
+                    .iter()
+                    .map(|spec| {
+                        PackageIdSpec::parse(spec)
+                            .with_context(|| format!("invalid package ID specification: `{spec}`"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            )),
+            UpdateOrExclude::Empty => Ok(UpdateOrExcludeResolved::Empty),
+        }
+    }
+}
+
+pub enum UpdateOrExcludeResolved {
+    Update(Vec<PackageIdSpec>),
+    Exclude(Vec<PackageIdSpec>),
+    Empty,
+}
+
+impl UpdateOrExcludeResolved {
+    pub fn get_remaining_specs(&self) -> IndexSet<PackageIdSpec> {
+        match self {
+            UpdateOrExcludeResolved::Update(to_update) => to_update.iter().cloned().collect(),
+            UpdateOrExcludeResolved::Exclude(_) | UpdateOrExcludeResolved::Empty => IndexSet::new(),
+        }
+    }
+
+    pub fn check_if_upgrade(&self, dependency: &Dependency) -> bool {
+        let contained = match self {
+            UpdateOrExcludeResolved::Update(packages)
+            | UpdateOrExcludeResolved::Exclude(packages) => packages.iter().any(|spec| {
+                spec.name() == dependency.package_name().as_str()
+                    && dependency.source_id().is_registry()
+                    && spec
+                        .url()
+                        .map_or(true, |url| url == dependency.source_id().url())
+                    && spec
+                        .version()
+                        .map_or(true, |v| dependency.version_req().matches(&v))
+            }),
+            UpdateOrExcludeResolved::Empty => return true,
+        };
+
+        contained && matches!(self, UpdateOrExcludeResolved::Update(_))
+    }
+}
+
 pub struct UpdateOptions<'a> {
     pub gctx: &'a GlobalContext,
-    pub to_update: Vec<String>,
+    pub update_or_exclude: UpdateOrExclude,
     pub precise: Option<&'a str>,
     pub recursive: bool,
     pub dry_run: bool,
@@ -95,62 +161,82 @@ pub fn update_lockfile(ws: &Workspace<'_>, opts: &UpdateOptions<'_>) -> CargoRes
     let mut registry = ws.package_registry()?;
     let mut to_avoid = HashSet::new();
 
-    if opts.to_update.is_empty() {
-        if !opts.workspace {
-            to_avoid.extend(previous_resolve.iter());
-            to_avoid.extend(previous_resolve.unused_patches());
-        }
-    } else {
-        let mut sources = Vec::new();
-        for name in opts.to_update.iter() {
-            let pid = previous_resolve.query(name)?;
-            if opts.recursive {
-                fill_with_deps(&previous_resolve, pid, &mut to_avoid, &mut HashSet::new());
-            } else {
-                to_avoid.insert(pid);
-                sources.push(match opts.precise {
-                    Some(precise) => {
-                        // TODO: see comment in `resolve.rs` as well, but this
-                        //       seems like a pretty hokey reason to single out
-                        //       the registry as well.
-                        if pid.source_id().is_registry() {
-                            pid.source_id().with_precise_registry_version(
-                                pid.name(),
-                                pid.version().clone(),
-                                precise,
-                            )?
-                        } else {
-                            pid.source_id().with_git_precise(Some(precise.to_string()))
+    match &opts.update_or_exclude {
+        UpdateOrExclude::Update(to_update) => {
+            let mut sources = Vec::new();
+            for name in to_update.iter() {
+                let pid = previous_resolve.query(name)?;
+                if opts.recursive {
+                    fill_with_deps(&previous_resolve, pid, &mut to_avoid, &mut HashSet::new());
+                } else {
+                    to_avoid.insert(pid);
+                    sources.push(match opts.precise {
+                        Some(precise) => {
+                            // TODO: see comment in `resolve.rs` as well, but this
+                            //       seems like a pretty hokey reason to single out
+                            //       the registry as well.
+                            if pid.source_id().is_registry() {
+                                pid.source_id().with_precise_registry_version(
+                                    pid.name(),
+                                    pid.version().clone(),
+                                    precise,
+                                )?
+                            } else {
+                                pid.source_id().with_git_precise(Some(precise.to_string()))
+                            }
                         }
-                    }
-                    None => pid.source_id().without_precise(),
-                });
-            }
-            if let Ok(unused_id) =
-                PackageIdSpec::query_str(name, previous_resolve.unused_patches().iter().cloned())
-            {
-                to_avoid.insert(unused_id);
-            }
-        }
-
-        // Mirror `--workspace` and never avoid workspace members.
-        // Filtering them out here so the above processes them normally
-        // so their dependencies can be updated as requested
-        to_avoid.retain(|id| {
-            for package in ws.members() {
-                let member_id = package.package_id();
-                // Skip checking the `version` because `previous_resolve` might have a stale
-                // value.
-                // When dealing with workspace members, the other fields should be a
-                // sufficiently unique match.
-                if id.name() == member_id.name() && id.source_id() == member_id.source_id() {
-                    return false;
+                        None => pid.source_id().without_precise(),
+                    });
+                }
+                if let Ok(unused_id) = PackageIdSpec::query_str(
+                    name,
+                    previous_resolve.unused_patches().iter().cloned(),
+                ) {
+                    to_avoid.insert(unused_id);
                 }
             }
-            true
-        });
 
-        registry.add_sources(sources)?;
+            // Mirror `--workspace` and never avoid workspace members.
+            // Filtering them out here so the above processes them normally
+            // so their dependencies can be updated as requested
+            to_avoid.retain(|id| {
+                for package in ws.members() {
+                    let member_id = package.package_id();
+                    // Skip checking the `version` because `previous_resolve` might have a stale
+                    // value.
+                    // When dealing with workspace members, the other fields should be a
+                    // sufficiently unique match.
+                    if id.name() == member_id.name() && id.source_id() == member_id.source_id() {
+                        return false;
+                    }
+                }
+                true
+            });
+
+            registry.add_sources(sources)?;
+        }
+        UpdateOrExclude::Exclude(to_exclude) => {
+            if !opts.workspace {
+                to_avoid.extend(previous_resolve.iter());
+                to_avoid.extend(previous_resolve.unused_patches());
+            }
+            let to_exclude_ids = to_exclude
+                .into_iter()
+                .map(|name| previous_resolve.query(name))
+                .collect::<CargoResult<Vec<_>>>()?;
+
+            to_avoid.retain(|pid| {
+                !to_exclude_ids
+                    .iter()
+                    .any(|excluded_pid| pid == excluded_pid)
+            });
+        }
+        UpdateOrExclude::Empty => {
+            if !opts.workspace {
+                to_avoid.extend(previous_resolve.iter());
+                to_avoid.extend(previous_resolve.unused_patches());
+            }
+        }
     }
 
     // Here we place an artificial limitation that all non-registry sources
@@ -217,19 +303,13 @@ pub fn print_lockfile_changes(
 }
 pub fn upgrade_manifests(
     ws: &mut Workspace<'_>,
-    to_update: &Vec<String>,
+    update_or_exclude: &UpdateOrExclude,
 ) -> CargoResult<UpgradeMap> {
     let gctx = ws.gctx();
     let mut upgrades = HashMap::new();
     let mut upgrade_messages = HashSet::new();
 
-    let to_update = to_update
-        .iter()
-        .map(|spec| {
-            PackageIdSpec::parse(spec)
-                .with_context(|| format!("invalid package ID specification: `{spec}`"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let update_or_exclude = update_or_exclude.resolve()?;
 
     // Updates often require a lot of modifications to the registry, so ensure
     // that we're synchronized against other Cargos.
@@ -238,7 +318,7 @@ pub fn upgrade_manifests(
     let mut registry = ws.package_registry()?;
     registry.lock_patches();
 
-    let mut remaining_specs: IndexSet<_> = to_update.iter().cloned().collect();
+    let mut remaining_specs = update_or_exclude.get_remaining_specs();
 
     for member in ws.members_mut().sorted() {
         debug!("upgrading manifest for `{}`", member.name());
@@ -250,7 +330,7 @@ pub fn upgrade_manifests(
             .try_map_dependencies(|d| {
                 upgrade_dependency(
                     &gctx,
-                    &to_update,
+                    &update_or_exclude,
                     &mut registry,
                     &mut upgrades,
                     &mut upgrade_messages,
@@ -311,7 +391,7 @@ pub fn upgrade_manifests(
 
 fn upgrade_dependency(
     gctx: &GlobalContext,
-    to_update: &Vec<PackageIdSpec>,
+    update_or_exclude: &UpdateOrExcludeResolved,
     registry: &mut PackageRegistry<'_>,
     upgrades: &mut UpgradeMap,
     upgrade_messages: &mut HashSet<String>,
@@ -326,18 +406,7 @@ fn upgrade_dependency(
         return Ok(dependency);
     }
 
-    if !to_update.is_empty()
-        && !to_update.iter().any(|spec| {
-            spec.name() == name.as_str()
-                && dependency.source_id().is_registry()
-                && spec
-                    .url()
-                    .map_or(true, |url| url == dependency.source_id().url())
-                && spec
-                    .version()
-                    .map_or(true, |v| dependency.version_req().matches(&v))
-        })
-    {
+    if !update_or_exclude.check_if_upgrade(&dependency) {
         trace!("skipping dependency `{name}` not selected for upgrading");
         return Ok(dependency);
     }

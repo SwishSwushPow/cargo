@@ -1,7 +1,7 @@
 use crate::command_prelude::*;
 
 use anyhow::anyhow;
-use cargo::ops::{self, UpdateOptions};
+use cargo::ops::{self, UpdateOptions, UpdateOrExclude};
 use cargo::util::print_available_packages;
 
 pub fn cli() -> Command {
@@ -81,10 +81,16 @@ pub fn exec(gctx: &mut GlobalContext, args: &ArgMatches) -> CliResult {
         }
     }
 
+    let update_or_exclude = if to_update.is_empty() {
+        UpdateOrExclude::Empty
+    } else {
+        UpdateOrExclude::Update(to_update)
+    };
+
     let update_opts = UpdateOptions {
         recursive: args.flag("recursive"),
         precise: args.get_one::<String>("precise").map(String::as_str),
-        to_update,
+        update_or_exclude,
         dry_run: args.dry_run(),
         workspace: args.flag("workspace"),
         gctx,
@@ -94,7 +100,7 @@ pub fn exec(gctx: &mut GlobalContext, args: &ArgMatches) -> CliResult {
         gctx.cli_unstable()
             .fail_if_stable_opt("--breaking", 12425)?;
 
-        let upgrades = ops::upgrade_manifests(&mut ws, &update_opts.to_update)?;
+        let upgrades = ops::upgrade_manifests(&mut ws, &update_opts.update_or_exclude)?;
         ops::resolve_ws(&ws, update_opts.dry_run)?;
         ops::write_manifest_upgrades(&ws, &upgrades, update_opts.dry_run)?;
 
